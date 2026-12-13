@@ -126,13 +126,16 @@ def discard_gradients(process: BaseSDTrainProcess) -> None:
 def skip_invalid_update(process: BaseSDTrainProcess) -> bool:
     import torch
 
-    invalid = getattr(process, "_muon_invalid_loss", False) or not all(
+    from toolkit.optimizer import update_scaler_after_skipped_step
+
+    nonfinite_gradients = not all(
         torch.isfinite(p.grad).all().item()
         for p in _parameters(process)
         if p.grad is not None
     )
-    if not invalid:
+    if not getattr(process, "_muon_invalid_loss", False) and not nonfinite_gradients:
         return False
+    update_scaler_after_skipped_step(process.optimizer, nonfinite_gradients)
     process.optimizer.zero_grad(set_to_none=True)
     discard_gradients(process)
     adaptive = getattr(process, "per_image_training", None)

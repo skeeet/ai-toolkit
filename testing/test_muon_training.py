@@ -8,8 +8,11 @@ from collections import OrderedDict
 from contextlib import nullcontext
 from pathlib import Path
 from types import MethodType, SimpleNamespace
+from unittest.mock import patch
 
 import torch
+from accelerate import Accelerator
+from accelerate.optimizer import AcceleratedOptimizer
 
 from toolkit.optimizer import get_optimizer
 from toolkit.optimizers.muon import Muon
@@ -92,6 +95,7 @@ def process(*, accumulation=1, adaptive=False):
             name_or_path="MOSS-Image-Base",
             model_kwargs={},
             low_vram=False,
+            refiner_name_or_path=None,
         ),
         network_config=SimpleNamespace(type="lokr"),
         network=SimpleNamespace(unet_loras=[torch.nn.ParameterList([parameter])]),
@@ -542,6 +546,7 @@ class MuonTrainingTest(unittest.TestCase):
         # Existing non-Muon malformed-state behavior remains log-and-continue.
         messages = []
         namespace = dict(
+            self=SimpleNamespace(network=None),
             load_optimizer=True,
             optimizer=adam,
             optimizer_type="adamw",
@@ -555,6 +560,104 @@ class MuonTrainingTest(unittest.TestCase):
             any("Failed to load optimizer state" in message for message in messages)
         )
 
+
+    def test_real_amp_overflow_backs_off_scale_and_finite_recovery_updates(
+        self,
+    ) -> None:
+        Accelerator(cpu=True)
+        trainer, parameter = process()
+        initial = parameter.detach().clone()
+        scaler = torch.amp.GradScaler("cpu", init_scale=16.0, growth_interval=1)
+        trainer.optimizer = AcceleratedOptimizer(
+            trainer.optimizer, device_placement=False, scaler=scaler
+        )
+
+        def scaled_backward(
+            batch: torch.Tensor, accum_scale: float = 1
+        ) -> torch.Tensor:
+            loss = (parameter * batch).sum()
+            scaler.scale(loss * accum_scale).backward()
+            return loss.detach()
+
+        trainer.train_single_accumulation = scaled_backward
+        trainer.hook_train_loop(torch.full_like(parameter, float("inf")))
+        torch.testing.assert_close(parameter, initial, rtol=0, atol=0)
+        self.assertEqual(scaler.get_scale(), 8.0)
+        self.assertTrue(trainer.optimizer.step_was_skipped)
+        self.assertEqual(trainer.optimizer.state, {})
+        # A nonfinite scalar replaced by the trainer can leave finite grads.
+        # Skip it without letting the scaler register a successful update.
+        trainer._muon_invalid_loss = True
+        trainer.hook_train_loop(self.batches[0])
+        self.assertEqual(scaler.get_scale(), 8.0)
+        torch.testing.assert_close(parameter, initial, rtol=0, atol=0)
+        expected, momentum = self.reference(parameter, [self.batches[1]])
+        trainer.hook_train_loop(self.batches[1])
+        self.assertEqual(scaler.get_scale(), 16.0)
+        self.assertFalse(trainer.optimizer.step_was_skipped)
+        torch.testing.assert_close(parameter, expected, rtol=0, atol=0)
+        torch.testing.assert_close(
+            trainer.optimizer.state[parameter]["momentum_buffer"],
+            momentum,
+            rtol=0,
+            atol=0,
+        )
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("toolkit.optimizer_param_groups"),
+        "transformer-block grouping patch is not installed",
+    )
+    def test_real_amp_two_group_clipping_unscales_once(self) -> None:
+        trainer, first = process()
+        second = torch.nn.Parameter(torch.tensor([[0.2, -0.3], [0.7, 0.1]]))
+        trainer.params = [
+            {"params": [first], "optimizer_grouping": "transformer_block"},
+            {"params": [second], "optimizer_grouping": "transformer_block"},
+        ]
+        trainer.train_config.max_grad_norm = 1.0
+        trainer.network_config.optimizer_grouping = "transformer_block"
+        scaler = torch.amp.GradScaler("cpu", init_scale=16.0)
+        accelerator = Accelerator(cpu=True)
+        accelerator.native_amp = True
+        accelerator.scaler = scaler
+        trainer.optimizer = AcceleratedOptimizer(
+            Muon(trainer.params, lr=0.01, weight_decay=0.01),
+            device_placement=False,
+            scaler=scaler,
+        )
+        accelerator._optimizers = [trainer.optimizer]
+        trainer.accelerator = accelerator
+        gradients = (
+            torch.tensor([[3.0, 4.0], [0.0, 0.0]]),
+            torch.tensor([[0.0, 0.0], [-8.0, 6.0]]),
+        )
+        expected = [torch.nn.Parameter(p.detach().clone()) for p in (first, second)]
+        reference = Muon(
+            [{"params": [p]} for p in expected], lr=0.01, weight_decay=0.01
+        )
+        for parameter, gradient in zip(expected, gradients):
+            parameter.grad = gradient.clone()
+            torch.nn.utils.clip_grad_norm_([parameter], 1.0)
+        reference.step()
+
+        def backward(
+            batch: tuple[torch.Tensor, torch.Tensor], accum_scale: float = 1
+        ) -> torch.Tensor:
+            loss = (first * batch[0]).sum() + (second * batch[1]).sum()
+            scaler.scale(loss * accum_scale).backward()
+            return loss.detach()
+
+        trainer.train_single_accumulation = backward
+        with patch.object(accelerator.state, "_mixed_precision", "fp16"):
+            trainer.hook_train_loop([gradients])
+        for actual, wanted in zip((first, second), expected):
+            torch.testing.assert_close(actual, wanted, rtol=0, atol=0)
+            torch.testing.assert_close(
+                trainer.optimizer.state[actual]["momentum_buffer"],
+                reference.state[wanted]["momentum_buffer"],
+                rtol=0,
+                atol=0,
+            )
 
 if __name__ == "__main__":
     unittest.main()

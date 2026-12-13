@@ -20,7 +20,9 @@ from toolkit import image_utils
 from toolkit.buckets import get_bucket_for_image_size, BucketResolution
 from toolkit.config_modules import DatasetConfig, preprocess_dataset_raw_config
 from toolkit.dataloader_mixins import CaptionMixin, BucketsMixin, LatentCachingMixin, Augments, CLIPCachingMixin, ControlCachingMixin, TextEmbeddingCachingMixin
-from toolkit.data_transfer_object.data_loader import FileItemDTO, DataLoaderBatchDTO, read_media_size
+from toolkit.data_transfer_object.data_loader import (
+    DataLoaderBatchDTO, FileItemDTO, read_media_size, read_oriented_image_size,
+)
 from toolkit.dataloader_mixins import compute_auto_frame_count
 from toolkit.lazy_file_list import LazyFileList, ItemSDView
 from toolkit.size_database import SizeDatabase
@@ -640,11 +642,7 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
                 try:
                     path = file_list[index]
                     if layout_image[index]:
-                        # Read dimensions and orientation without decoding the image pixels.
-                        with Image.open(path) as image:
-                            w, h = image.size
-                            if image.getexif().get(274) in (5, 6, 7, 8):
-                                w, h = h, w
+                        w, h = read_oriented_image_size(path)
                         video_total_frames = video_fps = None
                     else:
                         w, h, video_total_frames, video_fps = read_media_size(

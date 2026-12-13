@@ -3,9 +3,13 @@
 import copy
 import json
 import math
+import subprocess
+import sys
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from toolkit.per_image_adaptive import PerImageAdaptive
+from toolkit.per_image_adaptive import PerImageAdaptive, parse_per_image_adaptive_config
 
 KEYS = [f"ordinary-{i}" for i in range(12)] + ["candidate", "easy"]
 
@@ -447,6 +451,163 @@ class PerImageAdaptiveTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 PerImageAdaptive(options)
 
+
+    def test_config_parser_needs_no_runtime_controller_and_returns_independent_defaults(
+        self,
+    ) -> None:
+        supplied = {"mode": "observe", "easy_mult": 1}
+        before = dict(supplied)
+        with patch.object(
+            PerImageAdaptive,
+            "__init__",
+            side_effect=AssertionError("runtime controller created"),
+        ):
+            parsed = parse_per_image_adaptive_config(supplied)
+            default = parse_per_image_adaptive_config()
+            explicit_none = parse_per_image_adaptive_config(None)
+        self.assertEqual(supplied, before)
+        self.assertEqual(parsed["mode"], "observe")
+        self.assertIsInstance(parsed["easy_mult"], float)
+        self.assertEqual(default, explicit_none)
+        parsed["mode"] = "adaptive"
+        default["bins"] = 2
+        self.assertEqual(parse_per_image_adaptive_config()["bins"], 40)
+        for options in ([], "adaptive", {"extra": 1}, {"bins": False}):
+            with self.assertRaises(ValueError):
+                parse_per_image_adaptive_config(options)
+
+    def test_config_parser_remains_usable_without_importing_torch(self) -> None:
+        script = (
+            "import sys; from toolkit.per_image_adaptive import parse_per_image_adaptive_config; "
+            "assert parse_per_image_adaptive_config()['mode'] == 'off'; "
+            "assert 'torch' not in sys.modules"
+        )
+        subprocess.run(
+            [sys.executable, "-B", "-c", script],
+            check=True,
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+        )
+
+    def test_empty_dataset_and_disabled_state_round_trip_without_observations(
+        self,
+    ) -> None:
+        for mode in ("off", "observe", "adaptive"):
+            with self.subTest(mode=mode):
+                watch = PerImageAdaptive({"mode": mode})
+                watch.bind_dataset([])
+                report = watch.end_epoch(0)
+                self.assertEqual(report["images"], {})
+                self.assertEqual(report["observed_epochs"], 0)
+                state = json.loads(json.dumps(watch.state_dict(), allow_nan=False))
+                resumed = PerImageAdaptive({"mode": mode})
+                resumed.bind_dataset([])
+                resumed.load_state_dict(state)
+                self.assertEqual(resumed.state_dict(), state)
+                self.assertEqual(resumed.report(), report)
+
+    def test_binding_and_report_snapshots_do_not_alias_live_state(self) -> None:
+        watch = PerImageAdaptive({"mode": "adaptive"})
+        watch.bind_dataset(key for key in ("nested/b.png", "a.png", "a.png"))
+        self.assertEqual(watch.state_dict()["dataset_keys"], ["a.png", "nested/b.png"])
+        watch.record("a.png", 0, 0.0, 2.0)
+        watch.record("nested/b.png", 0, 1.0, 5.0)
+        watch.end_epoch(0)
+        original = watch.state_dict()
+        snapshot = watch.state_dict()
+        snapshot["images"]["a.png"]["history"][0][1][0][1] = 999
+        snapshot["config"]["mode"] = "off"
+        report = watch.report()
+        report["images"]["a.png"]["mean_residual"] = 999
+        report["bin_counts"][0] = 999
+        self.assertEqual(watch.state_dict(), original)
+        self.assertEqual(original["bin_counts"][0], 1)
+        self.assertEqual(original["bin_counts"][-1], 1)
+        with self.assertRaises(ValueError):
+            watch.bind_dataset(["different.png"])
+        self.assertEqual(watch.state_dict(), original)
+
+    def test_unknown_images_and_out_of_order_epochs_fail_without_mutation(self) -> None:
+        watch = controller()
+        before = watch.state_dict()
+        with self.assertRaises(KeyError):
+            watch.record("missing", 0, 0.5, 1.0)
+        self.assertEqual(watch.state_dict(), before)
+        watch.record("candidate", 2, 0.5, 1.0)
+        before = watch.state_dict()
+        with self.assertRaises(ValueError):
+            watch.record("easy", 3, 0.5, 1.0)
+        with self.assertRaises(ValueError):
+            watch.end_epoch(1)
+        self.assertEqual(watch.state_dict(), before)
+        watch.end_epoch(2)
+        self.assertEqual(watch.report()["observed_epochs"], 1)
+        with self.assertRaises(ValueError):
+            watch.end_epoch(1)
+
+    def test_configured_persistence_and_multiplier_limits_drive_classification(
+        self,
+    ) -> None:
+        watch = controller(
+            warmup_epochs=1,
+            persist_on=1,
+            persist_off=1,
+            trend_window=4,
+            throttle_mult=0.8,
+            stuck_floor=0.4,
+            escalate_every=1,
+            suspect_mult=0.9,
+            easy_mult=1.2,
+            easy_from_epoch=1,
+        )
+        self.assertEqual(epoch(watch, 0)["images"]["candidate"]["multiplier"], 0.9)
+        self.assertEqual(watch.multiplier("easy"), 1.2)
+        for e in range(1, 4):
+            report = epoch(watch, e)
+        self.assertEqual(report["images"]["candidate"]["verdict"], "stuck")
+        self.assertEqual(watch.multiplier("candidate"), 0.8)
+        epoch(watch, 4)
+        self.assertEqual(watch.multiplier("candidate"), 0.4)
+
+    def test_schema_failures_are_transactional_after_partially_valid_images(
+        self,
+    ) -> None:
+        watch = controller()
+        for e in range(3):
+            epoch(watch, e)
+        original = watch.state_dict()
+        variations = []
+        for name, value in (
+            ("version", True),
+            ("unexpected", 1),
+            ("bin_sums", [0.0]),
+            ("observed_epochs", 100),
+            ("pending_epoch", 0),
+        ):
+            state = copy.deepcopy(original)
+            state[name] = value
+            variations.append(state)
+        for field, value in (
+            ("confirmed", 1),
+            ("multiplier", -1),
+            ("stuck_votes", -1),
+            ("history", [[0, [[40, 1.0, 1]]]]),
+            ("history", [[0, [[0, 1.0, 1], [0, 1.0, 1]]]]),
+            ("stats", {"verdict": "made-up"}),
+            ("stats", {"verdict": "easy", "se": float("inf")}),
+        ):
+            state = copy.deepcopy(original)
+            state["images"]["easy"][field] = value
+            variations.append(state)
+        state = copy.deepcopy(original)
+        state["bin_counts"][10] += 1
+        variations.append(state)
+        for state in variations:
+            with self.subTest(keys=list(state), easy=state["images"]["easy"]):
+                with self.assertRaises(ValueError):
+                    watch.load_state_dict(state)
+                self.assertEqual(watch.state_dict(), original)
 
 if __name__ == "__main__":
     unittest.main()

@@ -44,6 +44,15 @@ def print_once(msg):
         printed_messages.append(msg)
 
 
+def read_oriented_image_size(path):
+    # Read dimensions and EXIF orientation without decoding the pixels.
+    with Image.open(path) as image:
+        width, height = image.size
+        if image.getexif().get(274) in (5, 6, 7, 8):
+            width, height = height, width
+    return width, height
+
+
 def read_media_size(path, is_audio_model, is_video, fast_image_size):
     # opens the file. returns (w, h, video_total_frames, video_fps); audio returns (length_ms, 1, None, None)
     video_total_frames = None
@@ -187,6 +196,14 @@ class FileItemDTO(
         self.text_embedding_uses_target_size = kwargs.get("text_embedding_uses_target_size", False)
         # (w, h, video_total_frames, video_fps) resolved by the dataset scan; read here when absent
         item_size = kwargs.get("item_size", None)
+        if (
+            item_size is None
+            and kwargs.get("moss_layout_bbox_transform")
+            and not self.is_audio_model
+            and not self.is_video
+        ):
+            width, height = read_oriented_image_size(self.path)
+            item_size = (width, height, None, None)
         if item_size is None:
             item_size = get_item_size(
                 self.path, size_database, dataset_root, self.is_audio_model, self.is_video,

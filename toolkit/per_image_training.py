@@ -192,7 +192,11 @@ def _effective_resume_context(context: Any) -> Any:
     # effective defaults without rewriting the serialized checkpoint context.
     network = {"optimizer_grouping": "default", **network}
     objective = objective.copy()
-    for key, default in (("timestep_shift", 0.0), ("timestep_scale", 1.0)):
+    for key, default in (
+        ("timestep_shift", 0.0),
+        ("timestep_scale", 1.0),
+        ("timestep_sigmoid_schedule", []),
+    ):
         if objective.get(key) is None:
             objective[key] = default
     return {**context, "network": network, "objective": objective}
@@ -310,6 +314,7 @@ class PerImageTraining:
                     "timestep_type",
                     "timestep_shift",
                     "timestep_scale",
+                    "timestep_sigmoid_schedule",
                     "linear_timesteps",
                     "linear_timesteps2",
                     "snr_gamma",
@@ -428,6 +433,31 @@ class PerImageTraining:
         self.raw_sum = self.weighted_sum = 0.0
         self.count = 0
 
+    def skip_invalid_update(self) -> bool:
+        import torch
+
+        from toolkit.optimizer import update_scaler_after_skipped_step
+
+        self.prepare_gradients()
+        optimizer = self.process.optimizer
+        nonfinite_gradients = not all(
+            torch.isfinite(parameter.grad).all().item()
+            for group in optimizer.param_groups
+            for parameter in group["params"]
+            if parameter.grad is not None
+        )
+        if not self.invalid and not nonfinite_gradients:
+            return False
+        update_scaler_after_skipped_step(optimizer, nonfinite_gradients)
+        optimizer.zero_grad(set_to_none=True)
+        self.finish(stepped=True, skipped=True)
+        self.process._muon_accumulated_grads = []
+        self.process._muon_invalid_loss = False
+        sampler = getattr(self.process, "infonoise_sampler", None)
+        if sampler is not None:
+            sampler.discard_pending()
+        return True
+
     def finish(self, *, stepped: bool, skipped: bool = False) -> None:
         if not stepped:
             self.gradients = [
@@ -479,7 +509,8 @@ class PerImageTraining:
         temporary = path.with_suffix(".json.tmp")
         try:
             temporary.write_text(
-                json.dumps(self.watch.report(), indent=2, allow_nan=False) + "\n"
+                json.dumps(self.watch.report(), indent=2, allow_nan=False) + "\n",
+                encoding="utf-8",
             )
             os.replace(temporary, path)
         finally:

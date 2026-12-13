@@ -84,7 +84,12 @@ def _number(value: object, minimum: float = 0.0) -> bool:
         return False
 
 
-def _config(options: Mapping[str, Any]) -> dict[str, Any]:
+def parse_per_image_adaptive_config(
+    options: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Parse configuration without allocating a runtime controller."""
+    if options is None:
+        options = {}
     if not isinstance(options, Mapping):
         raise ValueError("per-image adaptive configuration must be a mapping")
     unknown = set(options) - set(DEFAULTS)
@@ -179,7 +184,7 @@ class PerImageAdaptive:
     """
 
     def __init__(self, config: Mapping[str, Any] | None = None) -> None:
-        self.config = _config({} if config is None else config)
+        self.config = parse_per_image_adaptive_config(config)
         self._keys = None
         self._images = {}
         self._sums = [0.0] * self.config["bins"]
@@ -585,7 +590,9 @@ class PerImageAdaptive:
         ):
             raise ValueError("unsupported per-image adaptive checkpoint schema")
         saved_config = state["config"]
-        _config(saved_config)
+        if not isinstance(saved_config, Mapping):
+            raise ValueError("per-image adaptive configuration must be a mapping")
+        parse_per_image_adaptive_config(saved_config)
         # Snapshots from before policy selection contain every legacy option
         # except this key. Continue to reject incomplete or changed settings.
         if {"policy": "legacy", **saved_config} != self.config:

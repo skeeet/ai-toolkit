@@ -1,6 +1,19 @@
 import torch
 
 
+def update_scaler_after_skipped_step(optimizer, nonfinite_gradients: bool) -> None:
+    scaler = getattr(optimizer, "scaler", None)
+    if scaler is None or not scaler.is_enabled():
+        return
+    if nonfinite_gradients:
+        # The accelerated optimizer lets GradScaler detect overflow and skip
+        # the parameter update. Preserve gradients until that check runs.
+        optimizer.step()
+    else:
+        # Skip an invalid loss with finite gradients without growing the scale.
+        scaler.update(new_scale=scaler.get_scale())
+
+
 def get_optimizer(
         params,
         optimizer_type='adam',

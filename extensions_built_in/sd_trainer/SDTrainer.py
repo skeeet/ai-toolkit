@@ -2535,19 +2535,9 @@ class SDTrainer(BaseSDTrainProcess):
                 from toolkit.optimizers.muon_training import skip_invalid_update
                 if skip_invalid_update(self):
                     return OrderedDict({"loss": 0.0})
-            if getattr(self, 'per_image_training', None) is not None:
-                self.per_image_training.prepare_gradients()
-                finite = not self.per_image_training.invalid and all(
-                    torch.isfinite(p.grad).all().item()
-                    for group in self.optimizer.param_groups for p in group['params'] if p.grad is not None)
-                if not finite:
-                    self.optimizer.zero_grad(set_to_none=True)
-                    self.per_image_training.finish(stepped=True, skipped=True)
-                    self._muon_accumulated_grads = []
-                    sampler = getattr(self, 'infonoise_sampler', None)
-                    if sampler is not None:
-                        sampler.discard_pending()
-                    return OrderedDict({'loss': 0.0})
+            adaptive = getattr(self, 'per_image_training', None)
+            if adaptive is not None and adaptive.skip_invalid_update():
+                return OrderedDict({'loss': 0.0})
             # fix this for multi params
             if self.train_config.optimizer != 'adafactor':
                 if isinstance(self.params[0], dict):

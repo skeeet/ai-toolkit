@@ -947,7 +947,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
             meta = parse_metadata_from_safetensors(checkpoint.get('aitk_meta', {}))
         else:
             meta = load_metadata_from_safetensors(path)
-        if self.per_image_training is not None:
+        if getattr(self, 'per_image_training', None) is not None:
             if meta is None or 'per_image_adaptive' not in meta:
                 raise ValueError(
                     'Checkpoint has no per-image adaptive state; start a new run to enable adaptation'

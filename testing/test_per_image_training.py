@@ -11,11 +11,15 @@ from collections import OrderedDict
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
 
 import torch
+from accelerate import Accelerator
+from accelerate.optimizer import AcceleratedOptimizer
 
 from toolkit.dto import DTO
+from toolkit.optimizers.muon import Muon
 from toolkit.per_image_training import PerImageTraining, validate_process
 
 try:
@@ -913,6 +917,7 @@ class PerImageTrainingTests(unittest.TestCase):
                 if drop_keys:
                     del previous["context"]["objective"]["timestep_shift"]
                     del previous["context"]["objective"]["timestep_scale"]
+                    del previous["context"]["objective"]["timestep_sigmoid_schedule"]
                 resumed = process(items=[item], timestep_shift=0.0, timestep_scale=1.0)
                 resumed.network_config.optimizer_grouping = "default"
                 resumed._per_image_resume_state = previous
@@ -924,6 +929,7 @@ class PerImageTrainingTests(unittest.TestCase):
         for field, value in (
             ("timestep_shift", -0.5),
             ("timestep_scale", 0.75),
+            ("timestep_sigmoid_schedule", [{"start_step": 0, "shift": -0.5, "scale": 0.75}]),
             ("optimizer_grouping", "transformer_block"),
         ):
             with self.subTest(field=field):
@@ -1181,6 +1187,217 @@ class PerImageTrainingTests(unittest.TestCase):
                     0 if skipped else 2,
                 )
 
+
+    def _amp_process(self) -> tuple[NS, torch.nn.Parameter, torch.amp.GradScaler]:
+        Accelerator(cpu=True)
+        p = process()
+        parameter = torch.nn.Parameter(torch.tensor(1.0))
+        p.params = [parameter]
+        scaler = torch.amp.GradScaler("cpu", init_scale=8.0, growth_interval=2)
+        p.optimizer = AcceleratedOptimizer(
+            torch.optim.SGD([parameter], lr=0.1), device_placement=False, scaler=scaler
+        )
+        if InfoNoiseSampler is not None:
+            p.infonoise_sampler = InfoNoiseSampler(
+                {"bins": 4, "warmup_steps": 100}, seed=9
+            )
+        return p, parameter, scaler
+
+    def _record_amp_observation(self, p: NS) -> None:
+        item = image(dataset_config())
+        b = batch([item])
+        p.per_image_training.apply(
+            torch.ones(1), b, torch.tensor([500.0])
+        )
+        if p.infonoise_sampler is not None:
+            p.infonoise_sampler.record([0.5], [1.0])
+
+    def test_amp_overflow_backs_off_scaler_before_discarding_gradients(self) -> None:
+        p, parameter, scaler = self._amp_process()
+        bridge = p.per_image_training
+        self.assertTrue(
+            callable(getattr(bridge, "skip_invalid_update", None)),
+            "invalid-update handler missing",
+        )
+        before = bridge.watch.state_dict()
+        self._record_amp_observation(p)
+        scaler.scale(parameter * float("inf")).backward()
+        scaler.unscale_(p.optimizer.optimizer)
+        self.assertTrue(bridge.skip_invalid_update())
+        self.assertEqual(float(parameter.detach()), 1.0)
+        self.assertEqual(scaler.get_scale(), 4.0)
+        self.assertTrue(p.optimizer.step_was_skipped)
+        self.assertIsNone(parameter.grad)
+        self.assertFalse(bridge.pending)
+        self.assertEqual(bridge.watch.state_dict(), before)
+        if p.infonoise_sampler is not None:
+            self.assertFalse(p.infonoise_sampler.pending)
+        self._record_amp_observation(p)
+        scaler.scale(parameter.square()).backward()
+        scaler.unscale_(p.optimizer.optimizer)
+        self.assertFalse(bridge.skip_invalid_update())
+        p.optimizer.step()
+        bridge.finish(stepped=True)
+        self.assertAlmostEqual(float(parameter.detach()), 0.8, places=6)
+        self.assertEqual(scaler.get_scale(), 4.0)
+        self.assertEqual(sum(bridge.watch.state_dict()["bin_counts"]), 1)
+
+    def test_amp_finite_invalid_observation_resets_scaler_without_optimizer_step(
+        self,
+    ) -> None:
+        p, parameter, scaler = self._amp_process()
+        bridge = p.per_image_training
+        self.assertTrue(
+            callable(getattr(bridge, "skip_invalid_update", None)),
+            "invalid-update handler missing",
+        )
+        self._record_amp_observation(p)
+        scaler.scale(parameter.square()).backward()
+        scaler.unscale_(p.optimizer.optimizer)
+        bridge.invalid = True
+        self.assertTrue(bridge.skip_invalid_update())
+        self.assertEqual(float(parameter.detach()), 1.0)
+        self.assertEqual(scaler.get_scale(), 8.0)
+        self.assertIsNone(parameter.grad)
+        self.assertFalse(p.optimizer.optimizer.state)
+        self.assertFalse(bridge.pending)
+        self.assertEqual(sum(bridge.watch.state_dict()["bin_counts"]), 0)
+        self._record_amp_observation(p)
+        scaler.scale(parameter.square()).backward()
+        # A stale UNSCALED stage from the skipped update raises here.
+        scaler.unscale_(p.optimizer.optimizer)
+        self.assertFalse(bridge.skip_invalid_update())
+        p.optimizer.step()
+        bridge.finish(stepped=True)
+        self.assertAlmostEqual(float(parameter.detach()), 0.8, places=6)
+        self.assertEqual(scaler.get_scale(), 8.0)
+        self.assertEqual(sum(bridge.watch.state_dict()["bin_counts"]), 1)
+
+    def test_atomic_report_writing_replaces_json_and_cleans_failed_temporary(
+        self,
+    ) -> None:
+        p = process()
+        bridge = p.per_image_training
+        bridge.watch.record("0:same.png", 0, 0.5, 2.0)
+        bridge.watch.end_epoch(0)
+        with TemporaryDirectory(prefix="per-image-report-") as folder:
+            p.save_root = str(Path(folder) / "nested")
+            path = Path(p.save_root) / "per_image_adaptive.json"
+            PerImageTraining.write_report(bridge)
+            self.assertEqual(json.loads(path.read_text()), bridge.watch.report())
+            self.assertFalse(path.with_suffix(".json.tmp").exists())
+            previous = path.read_bytes()
+            bridge.watch.record("0:same.png", 1, 0.75, 3.0)
+            bridge.watch.end_epoch(1)
+            with patch(
+                "toolkit.per_image_training.os.replace",
+                side_effect=PermissionError("reader busy"),
+            ):
+                with self.assertRaises(PermissionError):
+                    PerImageTraining.write_report(bridge)
+            self.assertEqual(path.read_bytes(), previous)
+            self.assertFalse(path.with_suffix(".json.tmp").exists())
+            PerImageTraining.write_report(bridge)
+            self.assertEqual(json.loads(path.read_text()), bridge.watch.report())
+            self.assertNotEqual(path.read_bytes(), previous)
+
+    def test_telemetry_averages_individual_losses_across_uneven_microbatches(
+        self,
+    ) -> None:
+        cfg = dataset_config()
+        a, b, reg = (
+            image(cfg, "a.png"),
+            image(cfg, "b.png"),
+            image(cfg, "reg.png", reg=True),
+        )
+        p = process(items=[a, b, reg])
+        p.optimizer = NS(param_groups=[])
+        bridge = p.per_image_training
+        bridge.watch.multiplier = Mock(
+            side_effect=lambda key: 0.25 if key.endswith("a.png") else 1.1
+        )
+        first = batch([a, b])
+        bridge.apply(
+            torch.tensor([2.0, 4.0]),
+            first,
+            torch.tensor([100.0, 900.0]),
+        )
+        bridge.finish(stepped=False)
+        self.assertFalse(p.additional_logs)
+        self.assertEqual(bridge.count, 2)
+        final = batch([reg], epoch=1)
+        p.epoch_num = 1
+        bridge.apply(
+            torch.tensor([10.0]),
+            final,
+            torch.tensor([500.0]),
+        )
+        bridge.finish(stepped=True)
+        self.assertAlmostEqual(p.additional_logs["per_image/raw_loss"], 16 / 3)
+        self.assertAlmostEqual(
+            p.additional_logs["per_image/weighted_loss"], (0.5 + 4.4 + 10) / 3
+        )
+        self.assertEqual(sum(bridge.watch.state_dict()["bin_counts"]), 2)
+        self.assertEqual(bridge.active_epoch, 1)
+        self.assertEqual(bridge.watch.report()["epoch"], 0)
+        self.assertEqual(bridge.count, 0)
+        self.assertEqual(bridge.raw_sum, 0)
+        self.assertEqual(bridge.weighted_sum, 0)
+        bridge.write_report.assert_called_once()
+
+    def test_real_muon_update_uses_weighted_gradient_direction(self) -> None:
+        cfg = dataset_config()
+        items = [image(cfg, "a.png"), image(cfg, "b.png")]
+        p = process(items=items, optimizer="muon")
+        p.per_image_training.watch.multiplier = Mock(
+            side_effect=lambda key: 0.25 if key.endswith("a.png") else 1.1
+        )
+        parameter = torch.nn.Parameter(torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
+        p.params = [parameter]
+        p.optimizer = Muon(
+            [parameter],
+            lr=0.1,
+            momentum=0,
+            nesterov=False,
+            weight_decay=0,
+            ns_coefficients=(1.0, 0.0, 0.0),
+            ns_steps=1,
+        )
+        before = parameter.detach().clone()
+        masks = torch.tensor([[[[1.0, 0.0], [0.0, 0.0]]], [[[0.0, 0.0], [1.0, 0.0]]]])
+        gradient = None
+
+        def single(b: NS, accum_scale: float) -> torch.Tensor:
+            nonlocal gradient
+            pred = torch.stack([parameter, parameter.T])[:, None]
+            noise = torch.zeros_like(pred)
+            loss = CALCULATE(
+                p,
+                pred,
+                noise,
+                noise,
+                torch.tensor([250.0, 750.0]),
+                b,
+                mask_multiplier=masks,
+            )
+            (loss * accum_scale).backward()
+            gradient = parameter.grad.detach().clone()
+            return loss.detach()
+
+        p.train_single_accumulation = single
+        TRAIN(p, batch(items))
+        expected_gradient = torch.tensor([[0.0625, 0.55], [0.0, 0.0]])
+        torch.testing.assert_close(gradient, expected_gradient)
+        # One-step polynomial is an independent normalized-gradient oracle.
+        bf16_gradient = expected_gradient.to(torch.bfloat16)
+        normalized = (bf16_gradient / bf16_gradient.norm()).float()
+        expected = before - 0.1 * 0.2 * (2**0.5) * normalized
+        torch.testing.assert_close(parameter, expected, rtol=0, atol=1e-7)
+        unweighted = torch.tensor([[0.25, 0.5], [0.0, 0.0]], dtype=torch.bfloat16)
+        self.assertFalse(
+            torch.allclose(normalized, (unweighted / unweighted.norm()).float())
+        )
+        self.assertEqual(sum(p.per_image_training.watch.state_dict()["bin_counts"]), 2)
 
 if __name__ == "__main__":
     unittest.main()
