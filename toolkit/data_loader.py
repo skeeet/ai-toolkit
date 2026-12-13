@@ -476,6 +476,16 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
             dataset_path = dataset_config.folder_path
         transform = self.transform if dataset_config is self.dataset_config else self._build_transform(dataset_config)
         caption_dict = None
+        transform_layout_boxes = dataset_config.transforms_moss_layout_boxes(getattr(self.sd, "arch", None))
+        if transform_layout_boxes:
+            if not dataset_config.buckets:
+                raise ValueError("MOSS layout box transforms require buckets")
+            if dataset_config.augmentations:
+                raise ValueError("MOSS layout box transforms cannot track Albumentations")
+            if dataset_config.shuffle_tokens or dataset_config.token_dropout_rate or dataset_config.random_triggers:
+                raise ValueError(
+                    "MOSS layout JSON requires token shuffling, token dropout, and random triggers off"
+                )
 
         # check if dataset_path is a folder or json
         if os.path.isdir(dataset_path):
@@ -533,6 +543,7 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
         
         item_kwargs = dict(
             dataset_config=dataset_config,
+            moss_layout_bbox_transform=transform_layout_boxes,
             dataloader_transforms=transform,
             dataset_root=dataset_folder,
             encode_control_in_text_embeddings=self.sd.encode_control_in_text_embeddings if self.sd else False,
@@ -564,6 +575,7 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
         else:
             is_video = np.zeros(num_files, dtype=bool)
 
+        layout_image = transform_layout_boxes & ~is_audio & ~is_video
         bad = np.zeros(num_files, dtype=bool)
 
         def mark_bad(index, error):
@@ -609,6 +621,8 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
             usable &= ~is_video[has_row] | size_database.has_video[row]
             # audio lengths are always read from the file
             usable &= ~is_audio[has_row]
+            # MOSS boxes are in EXIF-oriented coordinates. Old size rows may use stored orientation.
+            usable &= ~layout_image[has_row]
             has_row = has_row[usable]
             row = row[usable]
             stored[has_row] = True
@@ -624,9 +638,18 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
         if len(to_read) > 0:
             for index in tqdm(to_read, desc="Reading new or changed files"):
                 try:
-                    w, h, video_total_frames, video_fps = read_media_size(
-                        file_list[index], bool(is_audio[index]), bool(is_video[index]), dataset_config.fast_image_size,
-                    )
+                    path = file_list[index]
+                    if layout_image[index]:
+                        # Read dimensions and orientation without decoding the image pixels.
+                        with Image.open(path) as image:
+                            w, h = image.size
+                            if image.getexif().get(274) in (5, 6, 7, 8):
+                                w, h = h, w
+                        video_total_frames = video_fps = None
+                    else:
+                        w, h, video_total_frames, video_fps = read_media_size(
+                            path, bool(is_audio[index]), bool(is_video[index]), dataset_config.fast_image_size,
+                        )
                     widths[index] = w
                     heights[index] = h
                     if video_total_frames is not None:
@@ -636,7 +659,7 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
                 except Exception as e:
                     mark_bad(index, e)
 
-        to_store = np.flatnonzero(was_read & ~is_audio)
+        to_store = np.flatnonzero(was_read & ~is_audio & ~layout_image)
         if len(to_store) > 0:
             rows[to_store] = size_database.set_rows(
                 [keys[index] for index in to_store.tolist()],
@@ -766,6 +789,8 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
 
     def _get_single_item(self, index, _attempts=0) -> 'FileItemDTO':
         file_item: 'FileItemDTO' = self.file_list.get_for_load(index)
+        if file_item.moss_layout_bbox_transform:
+            file_item.load_caption(self.caption_dict)
         try:
             file_item.load_and_process_image(file_item.dataloader_transforms or self.transform)
         except Exception as e:
@@ -775,7 +800,8 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
                 raise
             new_index = self._get_replacement_index(index)
             return self._get_single_item(new_index, _attempts=_attempts + 1)
-        file_item.load_caption(self.caption_dict)
+        if not file_item.moss_layout_bbox_transform:
+            file_item.load_caption(self.caption_dict)
         return file_item
 
     def __getitem__(self, item):
